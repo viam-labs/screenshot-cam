@@ -16,9 +16,25 @@ import (
 //
 //	[4 bytes LE uint32: display index]
 //
+// Demand  (parent -> child on stdin, sent while frames are being requested):
+//
+//	[4 bytes LE uint32: 0xFFFFFFFF]
+//
 // Frames  (child -> parent on stdout, continuous stream):
 //
 //	[4 bytes LE uint32: payload length] [payload: JPEG bytes]
+
+// demandMsg is sent in place of a display index to tell the child that frames
+// are being requested. No display index can be this large.
+const demandMsg uint32 = 0xFFFFFFFF
+
+// IdleTimeout is how long the child keeps capturing after the last demand
+// message. After that it sleeps until the next one, so a machine nobody is
+// requesting screenshots from does no capture or encode work.
+const IdleTimeout = 10 * time.Second
+
+// DefaultMaxFPS is the capture rate cap used when none is configured.
+const DefaultMaxFPS = 10
 
 func writeConfig(w io.Writer, displayIndex uint32) error {
 	var buf [4]byte
@@ -58,10 +74,15 @@ func readFrame(r io.Reader) ([]byte, error) {
 	return payload, nil
 }
 
-// RunContinuousChildLoop reads an initial config from stdin, then continuously
-// calls capture and writes JPEG frames to stdout. It watches stdin for config
-// updates (display index changes) and EOF (shutdown signal from parent).
-func RunContinuousChildLoop(capture func(displayIndex uint32, buf *bytes.Buffer) ([]byte, error)) error {
+// RunContinuousChildLoop reads an initial config from stdin, then calls capture
+// and writes JPEG frames to stdout, at most maxFPS times a second. It watches
+// stdin for config updates (display index changes), demand messages, and EOF
+// (shutdown signal from parent). It captures only while demand messages keep
+// arriving: after IdleTimeout without one, it sleeps until the next.
+func RunContinuousChildLoop(maxFPS float64, capture func(displayIndex uint32, buf *bytes.Buffer) ([]byte, error)) error {
+	if maxFPS <= 0 {
+		maxFPS = DefaultMaxFPS
+	}
 	displayIndex, err := readConfig(os.Stdin)
 	if err != nil {
 		return fmt.Errorf("reading initial config: %w", err)
@@ -69,21 +90,33 @@ func RunContinuousChildLoop(capture func(displayIndex uint32, buf *bytes.Buffer)
 	var currentDisplay atomic.Uint32
 	currentDisplay.Store(displayIndex)
 
-	//// Watch stdin for config updates and EOF.
+	// The parent waits for a first frame at startup, so start out active.
+	var lastDemand atomic.Int64
+	lastDemand.Store(time.Now().UnixNano())
+	wake := make(chan struct{}, 1)
+
+	// Watch stdin for config updates, demand messages and EOF.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for {
-			idx, err := readConfig(os.Stdin)
+			msg, err := readConfig(os.Stdin)
 			if err != nil {
 				return // EOF or broken pipe -> parent wants us to exit
 			}
-			currentDisplay.Store(idx)
+			if msg == demandMsg {
+				lastDemand.Store(time.Now().UnixNano())
+				select {
+				case wake <- struct{}{}:
+				default:
+				}
+				continue
+			}
+			currentDisplay.Store(msg)
 		}
 	}()
 
-	// don't do this faster than ~30fps. if capture takes 80ms+ as observed, we shouldn't get here
-	ticker := time.NewTicker(33 * time.Millisecond)
+	ticker := time.NewTicker(time.Duration(float64(time.Second) / maxFPS))
 	defer ticker.Stop()
 
 	var buf bytes.Buffer
@@ -93,12 +126,20 @@ func RunContinuousChildLoop(capture func(displayIndex uint32, buf *bytes.Buffer)
 			return nil
 		default:
 		}
+		// Nobody has asked for a frame recently: sleep until someone does.
+		if time.Since(time.Unix(0, lastDemand.Load())) > IdleTimeout {
+			select {
+			case <-done:
+				return nil
+			case <-wake:
+			}
+		}
 		data, capErr := capture(currentDisplay.Load(), &buf)
 		if capErr != nil {
+			// Fall through to the ticker wait: retrying at once spins a CPU core
+			// for as long as capture keeps failing (e.g. at the lock screen).
 			fmt.Fprintf(os.Stderr, "capture error: %v\n", capErr)
-			continue
-		}
-		if err := writeFrame(os.Stdout, data); err != nil {
+		} else if err := writeFrame(os.Stdout, data); err != nil {
 			return fmt.Errorf("writing frame: %w", err)
 		}
 		select {

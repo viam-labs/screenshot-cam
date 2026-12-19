@@ -6,7 +6,13 @@
 {
     // `display_index` is used to select a secondary monitor, and defaults to 0.
     // If you exceed the number of active displays, the module will log a subprocess panic on windows.
-    "display_index": 0
+    "display_index": 0,
+    // `persistent_mode` keeps a capture process running so images return quickly. Defaults to false.
+    "persistent_mode": true,
+    // `max_fps` caps how many screenshots per second persistent mode captures. Defaults to 10.
+    // Capture only runs while images are being requested: after 10 seconds with no request it
+    // stops, and the next request waits for a fresh screenshot.
+    "max_fps": 10
 }
 ```
 

@@ -56,6 +56,8 @@ type Config struct {
 	// target resize dimensions for captured screenshots (0 = use default behavior)
 	ResizeWidth  int `json:"resize_width,omitempty"`
 	ResizeHeight int `json:"resize_height,omitempty"`
+	// most screenshots per second to capture (persistent mode only; 0 = default of 10).
+	MaxFPS float64 `json:"max_fps,omitempty"`
 }
 
 type screenshotCamScreenshot struct {
@@ -79,6 +81,9 @@ func newScreenshotCamScreenshot(ctx context.Context, deps resource.Dependencies,
 	conf, err := resource.NativeConfig[*Config](rawConf)
 	if err != nil {
 		return nil, err
+	}
+	if conf.MaxFPS < 0 {
+		return nil, fmt.Errorf("max_fps must not be negative, got %g", conf.MaxFPS)
 	}
 
 	cancelCtx, cancelFunc := context.WithCancel(context.Background())
@@ -141,6 +146,9 @@ func (s *screenshotCamScreenshot) getOrStartPersistentChild() (*subproc.Persiste
 		bufSize = 4
 	}
 	cmdArgs := "-mode persistent"
+	if s.cfg.MaxFPS > 0 {
+		cmdArgs += fmt.Sprintf(" -max-fps %g", s.cfg.MaxFPS)
+	}
 	if s.cfg.ResizeWidth > 0 && s.cfg.ResizeHeight > 0 {
 		cmdArgs += fmt.Sprintf(" -resize-width %d -resize-height %d", s.cfg.ResizeWidth, s.cfg.ResizeHeight)
 	}

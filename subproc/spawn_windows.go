@@ -127,8 +127,24 @@ type PersistentChild struct {
 	done       chan struct{}         // closed when readLoop exits
 	closed     atomic.Bool           // set by Close() before teardown
 
+	stdinMu sync.Mutex // serializes writes to stdin
+
+	// lastDemand is when the last demand message was sent (unix nanos).
+	// freshAfter is the frame count when the child was last woken from idle:
+	// LatestFrame waits until a frame newer than that arrives.
+	lastDemand atomic.Int64
+	freshAfter atomic.Uint64
+
 	closeOnce sync.Once
 }
+
+const (
+	// demandInterval is the most often a demand message is sent to the child.
+	demandInterval = time.Second
+	// freshFrameTimeout bounds how long LatestFrame waits for the child to
+	// produce a frame after waking it from idle.
+	freshFrameTimeout = 5 * time.Second
+)
 
 // Done returns a channel that is closed when the child process has exited
 // (either crashed or was closed by the parent). Callers can select on it to
@@ -322,6 +338,8 @@ func StartPersistentChild(cmdArgs string, displayIndex uint32, bufferSize int) (
 		firstFrame: make(chan struct{}),
 		done:       make(chan struct{}),
 	}
+	// The child starts out capturing, as if a demand message had just been sent.
+	pc.lastDemand.Store(time.Now().UnixNano())
 	// Start the background frame reader. It loops on readFrame(p.stdout) and
 	// stores each payload into the ring buffer.
 	go pc.readLoop()
@@ -361,7 +379,10 @@ func (p *PersistentChild) readLoop() {
 		}
 		p.buf.Store(data)
 		done := time.Now()
-		if done.Sub(start) > 800*time.Millisecond {
+		// A long wait is expected when the child was idle, so only report it
+		// while frames were being requested.
+		active := start.Sub(time.Unix(0, p.lastDemand.Load())) < IdleTimeout
+		if active && done.Sub(start) > 800*time.Millisecond {
 			fmt.Fprintf(os.Stderr, "getting latest screenshot from child at %v took %v\n", done, done.Sub(start))
 		}
 		if first {
@@ -371,11 +392,19 @@ func (p *PersistentChild) readLoop() {
 	}
 }
 
-// LatestFrame returns the most recently captured screenshot as JPEG bytes.
-// It never blocks on pipe I/O; the data comes from the lock-free ring buffer.
+// LatestFrame returns the most recently captured screenshot as JPEG bytes from
+// the lock-free ring buffer. It also tells the child that frames are wanted.
+// If the child may have been idle, so the newest frame could be stale, it
+// waits for the child to capture a fresh one.
 func (p *PersistentChild) LatestFrame() ([]byte, error) {
 	if ep := p.readerErr.Load(); ep != nil {
 		return nil, *ep
+	}
+	if err := p.signalDemand(); err != nil {
+		return nil, err
+	}
+	if err := p.waitForFreshFrame(); err != nil {
+		return nil, err
 	}
 	data := p.buf.Load()
 	if data == nil {
@@ -384,9 +413,64 @@ func (p *PersistentChild) LatestFrame() ([]byte, error) {
 	return data, nil
 }
 
+// signalDemand sends a demand message to the child, at most once per
+// demandInterval. If the previous one was sent long enough ago that the child
+// may have gone idle, it also marks frames stored so far as stale.
+func (p *PersistentChild) signalDemand() error {
+	prev := p.lastDemand.Load()
+	now := time.Now()
+	if now.Sub(time.Unix(0, prev)) < demandInterval {
+		return nil
+	}
+	// Only one concurrent caller sends the message.
+	if !p.lastDemand.CompareAndSwap(prev, now.UnixNano()) {
+		return nil
+	}
+	// The child goes idle IdleTimeout after its last demand. Treat it as
+	// possibly idle well before that, to allow for timing slop between the
+	// processes; at worst a caller waits one extra frame.
+	if now.Sub(time.Unix(0, prev)) > IdleTimeout/2 {
+		p.freshAfter.Store(p.buf.Count())
+	}
+	p.stdinMu.Lock()
+	defer p.stdinMu.Unlock()
+	if err := writeConfig(p.stdin, demandMsg); err != nil {
+		return fmt.Errorf("signaling capture process: %w", err)
+	}
+	return nil
+}
+
+// waitForFreshFrame blocks until a frame newer than freshAfter has been
+// stored, the child exits, or freshFrameTimeout passes.
+func (p *PersistentChild) waitForFreshFrame() error {
+	want := p.freshAfter.Load()
+	if p.buf.Count() > want {
+		return nil
+	}
+	deadline := time.NewTimer(freshFrameTimeout)
+	defer deadline.Stop()
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for p.buf.Count() <= want {
+		select {
+		case <-p.done:
+			if ep := p.readerErr.Load(); ep != nil {
+				return *ep
+			}
+			return errors.New("capture process exited")
+		case <-deadline.C:
+			return errors.New("timed out waiting for a fresh screenshot from the capture process")
+		case <-poll.C:
+		}
+	}
+	return nil
+}
+
 // UpdateDisplayIndex sends a new display index to the child. The child's
 // capture loop picks it up atomically on the next iteration.
 func (p *PersistentChild) UpdateDisplayIndex(displayIndex uint32) error {
+	p.stdinMu.Lock()
+	defer p.stdinMu.Unlock()
 	return writeConfig(p.stdin, displayIndex)
 }
 
