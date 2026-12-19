@@ -32,6 +32,11 @@ func activeUserToken() (windows.Token, error) {
 	var hToken windows.Handle
 	ret, _, err := queryToken.Call(uintptr(sessionID), uintptr(unsafe.Pointer(&hToken)))
 	if ret == 0 {
+		// ERROR_NO_TOKEN means no user is logged on to the console session,
+		// typically because the machine is sitting at the Windows login screen.
+		if errors.Is(err, windows.ERROR_NO_TOKEN) {
+			return 0, fmt.Errorf("no user logged in to Windows (machine is at the login screen): %w", err)
+		}
 		return 0, fmt.Errorf("WTSQueryUserToken error %s", err)
 	}
 	return windows.Token(hToken), nil

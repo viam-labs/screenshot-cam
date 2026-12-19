@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kbinani/screenshot"
@@ -69,8 +70,9 @@ type screenshotCamScreenshot struct {
 	cancelFunc func()
 
 	// persistent child subprocess used in session 0 mode. nil until first use,
-	// re-created after any I/O failure.
-	child *subproc.PersistentChild
+	// re-created after any I/O failure. Guarded by childMu.
+	childMu sync.Mutex
+	child   *subproc.PersistentChild
 }
 
 func newScreenshotCamScreenshot(ctx context.Context, deps resource.Dependencies, rawConf resource.Config, logger logging.Logger) (camera.Camera, error) {
@@ -93,9 +95,14 @@ func newScreenshotCamScreenshot(ctx context.Context, deps resource.Dependencies,
 		cancelFunc: cancelFunc,
 	}
 	if subproc.ShouldSpawn() && conf.PersistentMode {
-		s.child, err = s.getOrStartPersistentChild()
+		// Start capturing early so frames are ready, but don't fail the build:
+		// at the Windows login screen there is no user session to capture yet.
+		// Images retries and returns the error until a user logs in.
+		s.childMu.Lock()
+		_, err := s.getOrStartPersistentChild()
+		s.childMu.Unlock()
 		if err != nil {
-			return nil, err
+			logger.Warnf("screen capture not started yet: %s", err)
 		}
 	}
 	return s, nil
@@ -124,6 +131,7 @@ func CheckSession(logger logging.Logger) error {
 }
 
 // getOrStartPersistentChild returns the cached persistent child, starting one if needed.
+// The caller must hold s.childMu.
 func (s *screenshotCamScreenshot) getOrStartPersistentChild() (*subproc.PersistentChild, error) {
 	if s.child != nil {
 		return s.child, nil
@@ -164,6 +172,7 @@ func (s *screenshotCamScreenshot) getOrStartPersistentChild() (*subproc.Persiste
 		s.logger.Errorf("screenshot-cam persistent child died unexpectedly; exiting module process")
 		os.Exit(1)
 	}(child)
+	s.child = child
 	return child, nil
 }
 
@@ -187,7 +196,13 @@ func (s *screenshotCamScreenshot) captureImageBytes() ([]byte, error) {
 		}
 		return buf.Bytes(), nil
 	} else if s.cfg.PersistentMode {
-		jpegBytes, err := s.child.LatestFrame()
+		s.childMu.Lock()
+		child, err := s.getOrStartPersistentChild()
+		s.childMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		jpegBytes, err := child.LatestFrame()
 		if err != nil {
 			return nil, err
 		}
@@ -253,8 +268,10 @@ func (s *screenshotCamScreenshot) Status(ctx context.Context) (map[string]interf
 
 func (s *screenshotCamScreenshot) Close(context.Context) error {
 	s.cancelFunc()
+	s.childMu.Lock()
 	c := s.child
 	s.child = nil
+	s.childMu.Unlock()
 	if c != nil {
 		if err := c.Close(); err != nil {
 			s.logger.Warnf("error closing persistent child: %s", err)
