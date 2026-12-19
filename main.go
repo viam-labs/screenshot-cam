@@ -32,6 +32,7 @@ var nTries = flag.Uint("n", 1, "number of images to capture (parent mode only)")
 var displayIndex = flag.Uint("display", 0, "display index to capture when there are multiple monitors")
 var resizeWidth = flag.Uint("resize-width", 0, "resize captured image to this width (0 = no resize)")
 var resizeHeight = flag.Uint("resize-height", 0, "resize captured image to this height (0 = no resize)")
+var maxFPS = flag.Float64("max-fps", subproc.DefaultMaxFPS, "most screenshots per second to capture (persistent mode only)")
 
 // newStderrLogger builds a debug-level logger that writes to stderr only.
 // Used by the `persistent` and `child` subprocess modes, where stdout is
@@ -124,7 +125,7 @@ func main() {
 			logger.Warnf("error checking session: %s", err)
 		}
 		logger.Debugf("%d active displays at startup", screenshot.NumActiveDisplays())
-		if err := subproc.RunContinuousChildLoop(func(d uint32, buf *bytes.Buffer) ([]byte, error) {
+		if err := subproc.RunContinuousChildLoop(*maxFPS, func(d uint32, buf *bytes.Buffer) ([]byte, error) {
 			return captureJPEG(logger, int(d), *resizeWidth, *resizeHeight, buf)
 		}); err != nil {
 			logger.Errorf("persistent child loop ended: %s", err)

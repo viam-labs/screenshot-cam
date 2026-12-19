@@ -53,6 +53,11 @@ func (rb *RingBuffer) Store(data []byte) {
 	rb.count.Add(1)
 }
 
+// Count returns how many frames have been stored so far.
+func (rb *RingBuffer) Count() uint64 {
+	return rb.count.Load()
+}
+
 // Load returns the most recent frame, or nil if no frame has been stored yet.
 // Safe for concurrent use by multiple readers.
 func (rb *RingBuffer) Load() []byte {
