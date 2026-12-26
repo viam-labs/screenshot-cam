@@ -3,6 +3,7 @@
 package subproc
 
 import (
+	"context"
 	"errors"
 	"io"
 )
@@ -26,7 +27,7 @@ func StartPersistentChild(cmdArgs string, displayIndex uint32, bufferSize int) (
 	return nil, errors.New("StartPersistentChild not supported on non-windows platforms")
 }
 
-func (*PersistentChild) LatestFrame() ([]byte, error) {
+func (*PersistentChild) LatestFrame(ctx context.Context) ([]byte, error) {
 	return nil, errors.New("not supported on non-windows platforms")
 }
 

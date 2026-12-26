@@ -1,6 +1,7 @@
 package subproc
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -131,7 +132,11 @@ type PersistentChild struct {
 
 	// lastDemand is when the last demand message was sent (unix nanos).
 	// freshAfter is the frame count when the child was last woken from idle:
-	// LatestFrame waits until a frame newer than that arrives.
+	// LatestFrame waits until a frame newer than that arrives. demandMu makes
+	// the check-and-update of both one step, so no caller can read freshAfter
+	// between another caller deciding the child was idle and recording it.
+	// readLoop reads lastDemand without the lock, hence the atomics.
+	demandMu   sync.Mutex
 	lastDemand atomic.Int64
 	freshAfter atomic.Uint64
 
@@ -212,13 +217,16 @@ func StartPersistentChild(cmdArgs string, displayIndex uint32, bufferSize int) (
 	// childIsRead=true for stdin (child reads from us), false for stdout/stderr
 	// (child writes to us). Each defer closes the parent end ONLY if the
 	// function returns an error — on success the parent end lives on in the
-	// returned PersistentChild.
+	// returned PersistentChild. Once the handles are wrapped in *os.File values
+	// below, those own them (and close them on GC), so filesOwnHandles turns
+	// these defers off to avoid closing a handle twice.
+	filesOwnHandles := false
 	stdinChild, stdinParent, err := makeInheritablePipe(true, 0)
 	if err != nil {
 		return nil, fmt.Errorf("creating stdin pipe: %w", err)
 	}
 	defer func() {
-		if retErr != nil {
+		if retErr != nil && !filesOwnHandles {
 			_ = windows.CloseHandle(stdinParent)
 		}
 	}()
@@ -231,7 +239,7 @@ func StartPersistentChild(cmdArgs string, displayIndex uint32, bufferSize int) (
 		return nil, fmt.Errorf("creating stdout pipe: %w", err)
 	}
 	defer func() {
-		if retErr != nil {
+		if retErr != nil && !filesOwnHandles {
 			_ = windows.CloseHandle(stdoutParent)
 		}
 	}()
@@ -243,7 +251,7 @@ func StartPersistentChild(cmdArgs string, displayIndex uint32, bufferSize int) (
 		return nil, fmt.Errorf("creating stderr pipe: %w", err)
 	}
 	defer func() {
-		if retErr != nil {
+		if retErr != nil && !filesOwnHandles {
 			_ = windows.CloseHandle(stderrParent)
 		}
 	}()
@@ -310,16 +318,21 @@ func StartPersistentChild(cmdArgs string, displayIndex uint32, bufferSize int) (
 	_ = windows.CloseHandle(stdoutChild)
 	_ = windows.CloseHandle(stderrChild)
 
-	// Wrap our parent-side stdin handle as a Go *os.File so we can use
-	// Write/Close instead of raw Win32 calls.
+	// Wrap our parent-side handles as Go *os.Files so we can use Read/Write/
+	// Close instead of raw Win32 calls. From here on the files own the handles.
 	stdinFile := os.NewFile(uintptr(stdinParent), "child-stdin")
+	stdoutFile := os.NewFile(uintptr(stdoutParent), "child-stdout")
+	stderrFile := os.NewFile(uintptr(stderrParent), "child-stderr")
+	filesOwnHandles = true
 
 	// Send the first config message — 4 bytes of LE uint32 display index.
 	// The child's RunContinuousChildLoop blocks at startup waiting for this
-	// (see readConfig at the top of that function). The deferred handle
-	// cleanups don't cover pi.Process/pi.Thread, so close them manually here.
+	// (see readConfig at the top of that function). Closing stdin makes the
+	// child exit if it is still running.
 	if err := writeConfig(stdinFile, displayIndex); err != nil {
 		_ = stdinFile.Close()
+		_ = stdoutFile.Close()
+		_ = stderrFile.Close()
 		_ = windows.CloseHandle(pi.Process)
 		_ = windows.CloseHandle(pi.Thread)
 		return nil, fmt.Errorf("writing initial config: %w", err)
@@ -332,8 +345,8 @@ func StartPersistentChild(cmdArgs string, displayIndex uint32, bufferSize int) (
 		process:    pi.Process,
 		thread:     pi.Thread,
 		stdin:      stdinFile,
-		stdout:     os.NewFile(uintptr(stdoutParent), "child-stdout"),
-		stderr:     os.NewFile(uintptr(stderrParent), "child-stderr"),
+		stdout:     stdoutFile,
+		stderr:     stderrFile,
 		buf:        NewRingBuffer(bufferSize),
 		firstFrame: make(chan struct{}),
 		done:       make(chan struct{}),
@@ -352,7 +365,9 @@ func StartPersistentChild(cmdArgs string, displayIndex uint32, bufferSize int) (
 	select {
 	case <-pc.firstFrame:
 	case <-pc.done:
-		// readLoop exited before delivering a frame.
+		// readLoop exited before delivering a frame. Close releases the process
+		// handles and stops the child if it is somehow still running.
+		_ = pc.Close()
 		if ep := pc.readerErr.Load(); ep != nil {
 			return nil, fmt.Errorf("child exited before first frame: %w", *ep)
 		}
@@ -396,14 +411,14 @@ func (p *PersistentChild) readLoop() {
 // the lock-free ring buffer. It also tells the child that frames are wanted.
 // If the child may have been idle, so the newest frame could be stale, it
 // waits for the child to capture a fresh one.
-func (p *PersistentChild) LatestFrame() ([]byte, error) {
+func (p *PersistentChild) LatestFrame(ctx context.Context) ([]byte, error) {
 	if ep := p.readerErr.Load(); ep != nil {
 		return nil, *ep
 	}
 	if err := p.signalDemand(); err != nil {
 		return nil, err
 	}
-	if err := p.waitForFreshFrame(); err != nil {
+	if err := p.waitForFreshFrame(ctx); err != nil {
 		return nil, err
 	}
 	data := p.buf.Load()
@@ -417,15 +432,14 @@ func (p *PersistentChild) LatestFrame() ([]byte, error) {
 // demandInterval. If the previous one was sent long enough ago that the child
 // may have gone idle, it also marks frames stored so far as stale.
 func (p *PersistentChild) signalDemand() error {
+	p.demandMu.Lock()
+	defer p.demandMu.Unlock()
 	prev := p.lastDemand.Load()
 	now := time.Now()
 	if now.Sub(time.Unix(0, prev)) < demandInterval {
 		return nil
 	}
-	// Only one concurrent caller sends the message.
-	if !p.lastDemand.CompareAndSwap(prev, now.UnixNano()) {
-		return nil
-	}
+	p.lastDemand.Store(now.UnixNano())
 	// The child goes idle IdleTimeout after its last demand. Treat it as
 	// possibly idle well before that, to allow for timing slop between the
 	// processes; at worst a caller waits one extra frame.
@@ -441,8 +455,8 @@ func (p *PersistentChild) signalDemand() error {
 }
 
 // waitForFreshFrame blocks until a frame newer than freshAfter has been
-// stored, the child exits, or freshFrameTimeout passes.
-func (p *PersistentChild) waitForFreshFrame() error {
+// stored, the child exits, ctx is done, or freshFrameTimeout passes.
+func (p *PersistentChild) waitForFreshFrame(ctx context.Context) error {
 	want := p.freshAfter.Load()
 	if p.buf.Count() > want {
 		return nil
@@ -458,6 +472,8 @@ func (p *PersistentChild) waitForFreshFrame() error {
 				return *ep
 			}
 			return errors.New("capture process exited")
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-deadline.C:
 			return errors.New("timed out waiting for a fresh screenshot from the capture process")
 		case <-poll.C:

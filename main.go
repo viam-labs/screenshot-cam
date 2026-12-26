@@ -89,7 +89,7 @@ func main() {
 
 		t0 := time.Now()
 		for i := uint(0); i < *nTries; i++ {
-			data, err := child.LatestFrame()
+			data, err := child.LatestFrame(context.Background())
 			if err != nil {
 				panic(err)
 			}

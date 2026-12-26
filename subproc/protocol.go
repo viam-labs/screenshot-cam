@@ -80,10 +80,14 @@ func readFrame(r io.Reader) ([]byte, error) {
 // (shutdown signal from parent). It captures only while demand messages keep
 // arriving: after IdleTimeout without one, it sleeps until the next.
 func RunContinuousChildLoop(maxFPS float64, capture func(displayIndex uint32, buf *bytes.Buffer) ([]byte, error)) error {
+	return runContinuousChildLoop(os.Stdin, os.Stdout, maxFPS, IdleTimeout, capture)
+}
+
+func runContinuousChildLoop(in io.Reader, out io.Writer, maxFPS float64, idleTimeout time.Duration, capture func(displayIndex uint32, buf *bytes.Buffer) ([]byte, error)) error {
 	if maxFPS <= 0 {
 		maxFPS = DefaultMaxFPS
 	}
-	displayIndex, err := readConfig(os.Stdin)
+	displayIndex, err := readConfig(in)
 	if err != nil {
 		return fmt.Errorf("reading initial config: %w", err)
 	}
@@ -100,7 +104,7 @@ func RunContinuousChildLoop(maxFPS float64, capture func(displayIndex uint32, bu
 	go func() {
 		defer close(done)
 		for {
-			msg, err := readConfig(os.Stdin)
+			msg, err := readConfig(in)
 			if err != nil {
 				return // EOF or broken pipe -> parent wants us to exit
 			}
@@ -127,7 +131,10 @@ func RunContinuousChildLoop(maxFPS float64, capture func(displayIndex uint32, bu
 		default:
 		}
 		// Nobody has asked for a frame recently: sleep until someone does.
-		if time.Since(time.Unix(0, lastDemand.Load())) > IdleTimeout {
+		// This is a loop because wake can hold a token left over from a demand
+		// that arrived while we were active; that alone should not trigger a
+		// capture.
+		for time.Since(time.Unix(0, lastDemand.Load())) > idleTimeout {
 			select {
 			case <-done:
 				return nil
@@ -139,7 +146,7 @@ func RunContinuousChildLoop(maxFPS float64, capture func(displayIndex uint32, bu
 			// Fall through to the ticker wait: retrying at once spins a CPU core
 			// for as long as capture keeps failing (e.g. at the lock screen).
 			fmt.Fprintf(os.Stderr, "capture error: %v\n", capErr)
-		} else if err := writeFrame(os.Stdout, data); err != nil {
+		} else if err := writeFrame(out, data); err != nil {
 			return fmt.Errorf("writing frame: %w", err)
 		}
 		select {

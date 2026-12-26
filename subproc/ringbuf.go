@@ -67,9 +67,10 @@ func (rb *RingBuffer) Load() []byte {
 			return nil
 		}
 		p := rb.slots[n&rb.mask].ptr.Load()
-		// If the writer has advanced size+ times since we read the counter,
-		// this slot may have been recycled. Retry with the current counter.
-		if rb.count.Load()-n < rb.size {
+		// Store writes frame n+size into this slot while the counter still
+		// reads n+size-1, so once the counter has advanced size-1 past n the
+		// slot may hold a newer frame. Retry with the current counter.
+		if rb.count.Load()-n < rb.size-1 {
 			if p == nil {
 				return nil
 			}
