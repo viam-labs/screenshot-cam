@@ -394,7 +394,10 @@ func (p *PersistentChild) readLoop() {
 		}
 		p.buf.Store(data)
 		done := time.Now()
-		if lag, slow := frameLag(start, done, time.Unix(0, p.lastDemand.Load())); slow {
+		// The first frame's wait includes starting the child process, which
+		// StartPersistentChild already bounds with its own timeout, so it is
+		// not a slow frame.
+		if lag, slow := frameLag(start, done, time.Unix(0, p.lastDemand.Load())); slow && !first {
 			fmt.Fprintf(os.Stderr, "getting latest screenshot from child at %v took %v\n", done, lag)
 		}
 		if first {
