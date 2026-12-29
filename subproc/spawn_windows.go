@@ -394,11 +394,8 @@ func (p *PersistentChild) readLoop() {
 		}
 		p.buf.Store(data)
 		done := time.Now()
-		// A long wait is expected when the child was idle, so only report it
-		// while frames were being requested.
-		active := start.Sub(time.Unix(0, p.lastDemand.Load())) < IdleTimeout
-		if active && done.Sub(start) > 800*time.Millisecond {
-			fmt.Fprintf(os.Stderr, "getting latest screenshot from child at %v took %v\n", done, done.Sub(start))
+		if lag, slow := frameLag(start, done, time.Unix(0, p.lastDemand.Load())); slow {
+			fmt.Fprintf(os.Stderr, "getting latest screenshot from child at %v took %v\n", done, lag)
 		}
 		if first {
 			close(p.firstFrame)

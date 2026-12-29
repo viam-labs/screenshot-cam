@@ -163,3 +163,28 @@ func TestChildLoopDisplayUpdatesAndDemandsConcurrently(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestFrameLag(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	sec := func(f float64) time.Time { return t0.Add(time.Duration(f * float64(time.Second))) }
+	for _, tc := range []struct {
+		name            string
+		start, done, ld time.Time
+		wantLag         time.Duration
+		wantSlow        bool
+	}{
+		// Seen on a boat: idle ~52s, woken by a request, frame 0.1s later.
+		{"woken from idle, fast", sec(0), sec(52.1), sec(52), 100 * time.Millisecond, false},
+		{"woken from idle, slow", sec(0), sec(54), sec(52), 2 * time.Second, true},
+		{"active, normal frame", sec(0), sec(0.1), sec(-3), 100 * time.Millisecond, false},
+		{"active, stalled", sec(0), sec(5), sec(-3), 5 * time.Second, true},
+		{"idle at start, no new demand", sec(0), sec(60), sec(-20), 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lag, slow := frameLag(tc.start, tc.done, tc.ld)
+			if lag != tc.wantLag || slow != tc.wantSlow {
+				t.Fatalf("frameLag = %v, %v; want %v, %v", lag, slow, tc.wantLag, tc.wantSlow)
+			}
+		})
+	}
+}

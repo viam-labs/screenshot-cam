@@ -36,6 +36,30 @@ const IdleTimeout = 10 * time.Second
 // DefaultMaxFPS is the capture rate cap used when none is configured.
 const DefaultMaxFPS = 10
 
+// slowFrameThreshold is how long the parent waits for a frame from an
+// active child before reporting it as slow.
+const slowFrameThreshold = 800 * time.Millisecond
+
+// frameLag reports how long the parent waited for a frame that arrived at
+// done, after it started waiting at start, and whether that wait was slow.
+// lastDemand is the last demand message sent, read when the frame arrived.
+//
+// Only time the child was expected to be capturing counts. While it is idle,
+// no frames arrive, and the wait ends only when a request wakes it, which
+// updates lastDemand. So if lastDemand is after start, the child was woken
+// mid-wait and the lag is measured from that wake-up. Otherwise it is measured
+// from start, but only if the child was still active then.
+func frameLag(start, done, lastDemand time.Time) (time.Duration, bool) {
+	from := start
+	if lastDemand.After(start) {
+		from = lastDemand
+	} else if start.Sub(lastDemand) >= IdleTimeout {
+		return 0, false
+	}
+	lag := done.Sub(from)
+	return lag, lag > slowFrameThreshold
+}
+
 func writeConfig(w io.Writer, displayIndex uint32) error {
 	var buf [4]byte
 	binary.LittleEndian.PutUint32(buf[:], displayIndex)
