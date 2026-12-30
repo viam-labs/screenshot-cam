@@ -42,7 +42,25 @@ jobs:
           go mod tidy
           git diff --exit-code -- go.mod go.sum
 
-  # The module has no tests; this cross-compiles it the way the Makefile does.
+  # The subproc package (ring buffer, capture loop) has no Windows imports, so
+  # its concurrency tests run on Linux under the race detector.
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # actions/setup-go@v7.0.0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: go test -race -count=3 ./subproc/
+
+  # Cross-compiles the module the way the Makefile does.
   build:
     name: Build
     runs-on: ubuntu-24.04

@@ -53,6 +53,11 @@ func (rb *RingBuffer) Store(data []byte) {
 	rb.count.Add(1)
 }
 
+// Count returns how many frames have been stored so far.
+func (rb *RingBuffer) Count() uint64 {
+	return rb.count.Load()
+}
+
 // Load returns the most recent frame, or nil if no frame has been stored yet.
 // Safe for concurrent use by multiple readers.
 func (rb *RingBuffer) Load() []byte {
@@ -62,9 +67,10 @@ func (rb *RingBuffer) Load() []byte {
 			return nil
 		}
 		p := rb.slots[n&rb.mask].ptr.Load()
-		// If the writer has advanced size+ times since we read the counter,
-		// this slot may have been recycled. Retry with the current counter.
-		if rb.count.Load()-n < rb.size {
+		// Store writes frame n+size into this slot while the counter still
+		// reads n+size-1, so once the counter has advanced size-1 past n the
+		// slot may hold a newer frame. Retry with the current counter.
+		if rb.count.Load()-n < rb.size-1 {
 			if p == nil {
 				return nil
 			}

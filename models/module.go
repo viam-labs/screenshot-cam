@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kbinani/screenshot"
@@ -55,6 +57,8 @@ type Config struct {
 	// target resize dimensions for captured screenshots (0 = use default behavior)
 	ResizeWidth  int `json:"resize_width,omitempty"`
 	ResizeHeight int `json:"resize_height,omitempty"`
+	// most screenshots per second to capture (persistent mode only; 0 = default of 10).
+	MaxFPS float64 `json:"max_fps,omitempty"`
 }
 
 type screenshotCamScreenshot struct {
@@ -63,20 +67,27 @@ type screenshotCamScreenshot struct {
 
 	logger       logging.Logger
 	cfg          *Config
-	hasWarnedTmp bool
+	hasWarnedTmp atomic.Bool
 
 	cancelCtx  context.Context
 	cancelFunc func()
 
 	// persistent child subprocess used in session 0 mode. nil until first use,
-	// re-created after any I/O failure.
-	child *subproc.PersistentChild
+	// re-created after any I/O failure. closed is set by Close so that a
+	// concurrent or later Images call cannot start a child nobody will close.
+	// Both are guarded by childMu.
+	childMu sync.Mutex
+	child   *subproc.PersistentChild
+	closed  bool
 }
 
 func newScreenshotCamScreenshot(ctx context.Context, deps resource.Dependencies, rawConf resource.Config, logger logging.Logger) (camera.Camera, error) {
 	conf, err := resource.NativeConfig[*Config](rawConf)
 	if err != nil {
 		return nil, err
+	}
+	if conf.MaxFPS < 0 {
+		return nil, fmt.Errorf("max_fps must not be negative, got %g", conf.MaxFPS)
 	}
 
 	cancelCtx, cancelFunc := context.WithCancel(context.Background())
@@ -93,9 +104,14 @@ func newScreenshotCamScreenshot(ctx context.Context, deps resource.Dependencies,
 		cancelFunc: cancelFunc,
 	}
 	if subproc.ShouldSpawn() && conf.PersistentMode {
-		s.child, err = s.getOrStartPersistentChild()
+		// Start capturing early so frames are ready, but don't fail the build:
+		// at the Windows login screen there is no user session to capture yet.
+		// Images retries and returns the error until a user logs in.
+		s.childMu.Lock()
+		_, err := s.getOrStartPersistentChild()
+		s.childMu.Unlock()
 		if err != nil {
-			return nil, err
+			logger.Warnf("screen capture not started yet: %s", err)
 		}
 	}
 	return s, nil
@@ -124,7 +140,11 @@ func CheckSession(logger logging.Logger) error {
 }
 
 // getOrStartPersistentChild returns the cached persistent child, starting one if needed.
+// The caller must hold s.childMu.
 func (s *screenshotCamScreenshot) getOrStartPersistentChild() (*subproc.PersistentChild, error) {
+	if s.closed {
+		return nil, errors.New("camera is closed")
+	}
 	if s.child != nil {
 		return s.child, nil
 	}
@@ -133,6 +153,9 @@ func (s *screenshotCamScreenshot) getOrStartPersistentChild() (*subproc.Persiste
 		bufSize = 4
 	}
 	cmdArgs := "-mode persistent"
+	if s.cfg.MaxFPS > 0 {
+		cmdArgs += fmt.Sprintf(" -max-fps %g", s.cfg.MaxFPS)
+	}
 	if s.cfg.ResizeWidth > 0 && s.cfg.ResizeHeight > 0 {
 		cmdArgs += fmt.Sprintf(" -resize-width %d -resize-height %d", s.cfg.ResizeWidth, s.cfg.ResizeHeight)
 	}
@@ -164,10 +187,11 @@ func (s *screenshotCamScreenshot) getOrStartPersistentChild() (*subproc.Persiste
 		s.logger.Errorf("screenshot-cam persistent child died unexpectedly; exiting module process")
 		os.Exit(1)
 	}(child)
+	s.child = child
 	return child, nil
 }
 
-func (s *screenshotCamScreenshot) captureImageBytes() ([]byte, error) {
+func (s *screenshotCamScreenshot) captureImageBytes(ctx context.Context) ([]byte, error) {
 	if !shouldSpawnCached {
 		// note: this code isn't reachable on windows in service mode; the NON ShouldSpawn
 		// path hits the persistent child below.
@@ -187,7 +211,13 @@ func (s *screenshotCamScreenshot) captureImageBytes() ([]byte, error) {
 		}
 		return buf.Bytes(), nil
 	} else if s.cfg.PersistentMode {
-		jpegBytes, err := s.child.LatestFrame()
+		s.childMu.Lock()
+		child, err := s.getOrStartPersistentChild()
+		s.childMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		jpegBytes, err := child.LatestFrame(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -197,8 +227,7 @@ func (s *screenshotCamScreenshot) captureImageBytes() ([]byte, error) {
 	if strings.ToLower(td) == "c:\\windows\\systemtemp" {
 		// this is an experimental workaround for an access denied bug we've seen
 		newTd := "C:\\windows\\TEMP"
-		if !s.hasWarnedTmp {
-			s.hasWarnedTmp = true
+		if s.hasWarnedTmp.CompareAndSwap(false, true) {
 			s.logger.Warnf("applying workaround to rewrite tempdir from %s to %s", td, newTd)
 		}
 		td = newTd
@@ -219,7 +248,7 @@ func (s *screenshotCamScreenshot) captureImageBytes() ([]byte, error) {
 }
 
 func (s *screenshotCamScreenshot) Images(ctx context.Context, filterSourceNames []string, extra map[string]interface{}) ([]camera.NamedImage, resource.ResponseMetadata, error) {
-	raw, err := s.captureImageBytes()
+	raw, err := s.captureImageBytes(ctx)
 	if err != nil {
 		return nil, resource.ResponseMetadata{}, err
 	}
@@ -253,8 +282,11 @@ func (s *screenshotCamScreenshot) Status(ctx context.Context) (map[string]interf
 
 func (s *screenshotCamScreenshot) Close(context.Context) error {
 	s.cancelFunc()
+	s.childMu.Lock()
+	s.closed = true
 	c := s.child
 	s.child = nil
+	s.childMu.Unlock()
 	if c != nil {
 		if err := c.Close(); err != nil {
 			s.logger.Warnf("error closing persistent child: %s", err)

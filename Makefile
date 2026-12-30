@@ -2,18 +2,19 @@ BIN_OUTPUT_PATH = bin
 TOOL_BIN = bin/gotools/$(shell uname -s)-$(shell uname -m)
 UNAME_S ?= $(shell uname -s)
 GOPATH = $(HOME)/go/bin
+LDFLAGS = -ldflags="-s -w"
 export PATH := ${PATH}:$(GOPATH) 
 
 build:
 	rm -f $(BIN_OUTPUT_PATH)/screenshot-cam
-	go build $(LDFLAGS) -o $(BIN_OUTPUT_PATH)/screenshot-cam main.go
+	go build -trimpath $(LDFLAGS) -o $(BIN_OUTPUT_PATH)/screenshot-cam main.go
 
 module.tar.gz: build
 	rm -f $(BIN_OUTPUT_PATH)/module.tar.gz
 	tar czf $(BIN_OUTPUT_PATH)/module.tar.gz $(BIN_OUTPUT_PATH)/screenshot-cam
 
 windows:
-	GOOS=windows GOARCH=amd64 go build -tags no_cgo -ldflags="-s -w" .
+	GOOS=windows GOARCH=amd64 go build -trimpath -tags no_cgo $(LDFLAGS) .
 	rm -f module.tar.gz
 	tar czf module.tar.gz screenshot-cam.exe meta.json
 
